@@ -1,0 +1,21 @@
+{
+  "updated_utc": "2026-08-27T18:22:05Z",
+  "note": "Demo-grade data. yfinance is scraped/unlicensed and Yahoo's adjusted history can be silently revised. SPY/TLT embed ETF fees and tracking error. For client-adjacent work use licensed index/futures data and FRED cash. Option benchmarks are CBOE published total-return indices.",
+  "files": {
+    "data/prices.parquet": {
+      "sha256": "b1b70007a856dcc90cc383f95f763e49e4daf8af083416e3a40114414c80a351",
+      "source": "yfinance SPY/TLT auto_adjust=True",
+      "rows": 5951
+    },
+    "data/cash_rate.parquet": {
+      "sha256": "43da8287390ddac42c312cddf58070ae5711274d31cbc9ac2d4b7bb75164e7ff",
+      "source": "yfinance ^IRX (13w T-bill)",
+      "rows": 5945
+    },
+    "data/options_benchmarks.parquet": {
+      "sha256": "4c577a27d3017f90a0093c3ab5700949217f073471aabd4278a97b2f3232e5f2",
+      "source": "CBOE CDN CSV (PPUT/CLL/CLLZ)",
+      "rows": 5953
+    }
+  }
+}

@@ -1,28 +1,63 @@
 """Defensive overlay strategy implementations.
 
-All five strategies share these conventions:
-- Monthly rebalancing happens on the last actual trading day of each calendar
-  month (NOT the calendar last day, NOT the BMonthEnd Friday — the last day in
-  our index that falls within the month). See `_last_trading_day_of_month`.
-- All signals/weights computed at close of day t are applied to day t+1's
-  return via `.shift(1)`. Every such line is commented.
-- Returns are simple arithmetic. Cash earns 0%.
-- The first ~60 trading days produce zero-return rows for vol-windowed
-  strategies (insufficient history); after day 60 there are no NaN values.
+Shared conventions
+------------------
+- Signals computed at close of day t are applied to day t+`signal_lag`'s return
+  via `.shift(signal_lag)`. lag=1 is the index convention (execute at signal
+  close); lag=2 is the more conservative trade-next-day convention.
+- Portfolio return with cash/funding:
+      r_port = rf + sum_i w_i * (r_i - rf)
+  Cash leg (1 - sum w) earns rf; exposure above 1 pays rf on the borrowed sleeve.
+- Vol-targeted / vol-scaled overlays use a *daily* short-window realized vol
+  (default 20d), not monthly-and-hold. Live risk-control indices rebalance daily.
+- Buy & Hold SPY is left unscaled as the unmanaged reference. The four overlays
+  are held to a common ex-ante vol target so drawdowns are comparable.
+- For two assets, equal-risk-contribution weights are exactly inverse-vol
+  (w₁σ₁ = w₂σ₂), independent of correlation. What separates this from
+  production risk parity is leverage to a vol target and its funding cost —
+  not a covariance matrix. See README.
+- 60/40 still rebalances to target on the last actual trading day of each
+  month with drift between rebalances; a daily vol-scale is then applied on
+  top so it shares the common risk budget. Labelled "Long-Duration" because
+  TLT is ~17-duration, not the Agg.
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Callable
 
 import numpy as np
 import pandas as pd
 
-from config import STRATEGY_LABELS, TRADING_DAYS_PER_YEAR
-from data_loader import load_prices
+from config import (
+    COST_BPS,
+    DEFAULT_EXPOSURE_CAP,
+    DEFAULT_SIGNAL_LAG,
+    DEFAULT_SMA_MONTHS,
+    DEFAULT_VOL_TARGET,
+    DEFAULT_VOL_TOLERANCE,
+    DEFAULT_VOL_WINDOW,
+    STRATEGY_LABELS,
+    TRADING_DAYS_PER_YEAR,
+)
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Parameter bundle
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class StrategyParams:
+    vol_target: float = DEFAULT_VOL_TARGET
+    vol_window: int = DEFAULT_VOL_WINDOW
+    sma_months: int = DEFAULT_SMA_MONTHS
+    exposure_cap: float = DEFAULT_EXPOSURE_CAP
+    vol_tolerance: float = DEFAULT_VOL_TOLERANCE  # relative; 0 = rebalance every day
+    signal_lag: int = DEFAULT_SIGNAL_LAG  # 1 or 2
 
 
 # ---------------------------------------------------------------------------
@@ -30,179 +65,331 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 def _last_trading_day_of_month(idx: pd.DatetimeIndex) -> pd.DatetimeIndex:
-    """Return the DatetimeIndex of the last actual trading day in each calendar
-    month present in `idx`.
+    """Last actual trading day in each calendar month present in `idx`.
 
-    This is deliberately distinct from pandas' 'BME' frequency, which gives
-    the last business day of the month even when that day is a holiday and not
-    in our trading-day index. We need actual trading dates so signals align
-    cleanly with available price observations.
+    Deliberately distinct from pandas 'BME', which can land on a holiday that
+    is not in our trading-day index.
     """
     s = pd.Series(np.arange(len(idx)), index=idx)
-    # Group by (year, month), take the last positional index in each group.
     pos_per_month = s.groupby([idx.year, idx.month]).max().to_numpy()
     return idx[pos_per_month]
 
 
-# ---------------------------------------------------------------------------
-# Strategy 1 — Buy & Hold SPY
-# ---------------------------------------------------------------------------
-
-def buy_and_hold_spy(prices: pd.DataFrame) -> tuple[pd.Series, pd.DataFrame]:
-    """100% SPY at all times. No rebalancing decisions, no timing risk."""
-    spy_ret = prices["SPY"].pct_change().fillna(0.0)  # day-0 NaN -> 0 (entry day)
-    daily_returns = spy_ret.rename(STRATEGY_LABELS["buy_and_hold_spy"])
-    exposures = pd.DataFrame({"SPY": 1.0}, index=prices.index)
-    return daily_returns, exposures
+def _asset_returns(prices: pd.DataFrame) -> pd.DataFrame:
+    return prices.pct_change().fillna(0.0)
 
 
-# ---------------------------------------------------------------------------
-# Strategy 2 — 60/40 SPY/TLT, rebalanced monthly
-# ---------------------------------------------------------------------------
+def _realized_vol(returns: pd.Series, window: int) -> pd.Series:
+    return returns.rolling(window).std(ddof=1) * np.sqrt(TRADING_DAYS_PER_YEAR)
 
-def sixty_forty(prices: pd.DataFrame) -> tuple[pd.Series, pd.DataFrame]:
-    """60% SPY / 40% TLT, rebalanced to target weights at close of the last
-    trading day of each month. Between rebalances, weights drift with realized
-    returns so today's portfolio return uses yesterday's end-of-day weights.
+
+def portfolio_returns(
+    weights: pd.DataFrame,
+    asset_rets: pd.DataFrame,
+    rf: pd.Series,
+) -> pd.Series:
+    """r = rf + Σ w_i (r_i − rf). Cash earns rf; leverage above 1 pays rf."""
+    cols = [c for c in weights.columns if c in asset_rets.columns]
+    w = weights[cols]
+    r = asset_rets[cols]
+    # Broadcast rf against each asset column.
+    excess = r.sub(rf, axis=0)
+    return rf + (w * excess).sum(axis=1)
+
+
+def apply_lag(weights: pd.DataFrame, lag: int) -> pd.DataFrame:
+    """Shift close-t weights so they apply to day t+lag's return."""
+    if lag < 1:
+        raise ValueError(f"signal_lag must be >= 1, got {lag}")
+    return weights.shift(lag).fillna(0.0)
+
+
+def apply_tolerance_band(exposure: pd.Series, tolerance: float) -> pd.Series:
+    """Hold the prior exposure unless the new target moves by more than `tolerance`.
+
+    Live risk-control indices use a band so they do not trade every day on noise.
+    `tolerance` is relative (|new/old - 1|); 0 disables the band. Leading NaNs
+    (vol burn-in) stay NaN until the first finite target, then hold/step.
     """
-    target = np.array([0.60, 0.40])  # [SPY, TLT]
-    spy_ret = prices["SPY"].pct_change().fillna(0.0).to_numpy()
-    tlt_ret = prices["TLT"].pct_change().fillna(0.0).to_numpy()
+    if tolerance <= 0:
+        return exposure
+    out = exposure.copy()
+    last = float("nan")
+    for i, val in enumerate(exposure.to_numpy()):
+        if not np.isfinite(val):
+            out.iloc[i] = val
+            continue
+        if not np.isfinite(last):
+            last = float(val)
+            out.iloc[i] = last
+            continue
+        if last == 0.0:
+            # Flat-to-risked: always accept the new target.
+            if abs(val) > 0:
+                last = float(val)
+        elif abs(val / last - 1.0) >= tolerance:
+            last = float(val)
+        out.iloc[i] = last
+    return out
 
-    # Boolean mask, True on the last trading day of each calendar month.
+
+def one_way_turnover(weights: pd.DataFrame) -> pd.Series:
+    """Daily one-way turnover = 0.5 * Σ |Δw_i| (cash sleeve excluded)."""
+    asset_cols = [c for c in weights.columns if c != "Cash"]
+    return 0.5 * weights[asset_cols].diff().abs().sum(axis=1).fillna(0.0)
+
+
+def transaction_costs(
+    weights: pd.DataFrame,
+    cost_bps: dict[str, float] | None = None,
+) -> pd.Series:
+    """Daily cost = Σ |Δw_i| * bps_i / 1e4. Uses one-way |Δw| per sleeve."""
+    bps = cost_bps or COST_BPS
+    asset_cols = [c for c in weights.columns if c in bps]
+    costs = pd.Series(0.0, index=weights.index)
+    for col in asset_cols:
+        costs = costs + weights[col].diff().abs().fillna(0.0) * (bps[col] / 1e4)
+    return costs
+
+
+def common_start_date(
+    prices: pd.DataFrame,
+    params: StrategyParams,
+) -> pd.Timestamp:
+    """First date after the longest burn-in (trend SMA), post signal lag.
+
+    Trend needs `sma_months` month-end closes before its first valid signal.
+    Vol windows are shorter, so the SMA dominates. Every strategy is then
+    evaluated from this date so burn-in cash drag does not distort rankings.
+    """
+    me = _last_trading_day_of_month(prices.index)
+    if len(me) < params.sma_months:
+        raise ValueError("Not enough month-ends for SMA burn-in")
+    # rolling(N).mean() is first valid at positional index N-1.
+    first_signal_me = me[params.sma_months - 1]
+    loc = prices.index.get_loc(first_signal_me)
+    start_loc = loc + params.signal_lag
+    if start_loc >= len(prices.index):
+        raise ValueError("signal_lag pushes common start past end of sample")
+    return prices.index[start_loc]
+
+
+def truncate_to_common_start(
+    returns: pd.Series,
+    weights: pd.DataFrame,
+    start: pd.Timestamp,
+) -> tuple[pd.Series, pd.DataFrame]:
+    return returns.loc[start:], weights.loc[start:]
+
+
+# ---------------------------------------------------------------------------
+# Strategy 1 — Buy & Hold SPY (unscaled reference)
+# ---------------------------------------------------------------------------
+
+def buy_and_hold_spy(
+    prices: pd.DataFrame,
+    rf: pd.Series,
+    params: StrategyParams | None = None,
+) -> tuple[pd.Series, pd.DataFrame]:
+    """100% SPY at all times. Unmanaged reference — not vol-scaled.
+
+    Still routes through portfolio_returns so the cash/funding identity holds
+    (here: fully invested, cash=0, r_port = r_SPY).
+    """
+    params = params or StrategyParams()
+    rets = _asset_returns(prices)
+    w = pd.DataFrame({"SPY": 1.0}, index=prices.index)
+    # No signal lag for a static full allocation — exposure is known ex ante.
+    port = portfolio_returns(w, rets, rf)
+    exposures = w.copy()
+    exposures["Cash"] = 0.0
+    return port.rename(STRATEGY_LABELS["buy_and_hold_spy"]), exposures
+
+
+# ---------------------------------------------------------------------------
+# Strategy 2 — 60/40 Long-Duration (TLT), monthly rebalance + daily vol-scale
+# ---------------------------------------------------------------------------
+
+def sixty_forty(
+    prices: pd.DataFrame,
+    rf: pd.Series,
+    params: StrategyParams | None = None,
+) -> tuple[pd.Series, pd.DataFrame]:
+    """60% SPY / 40% TLT, monthly rebalance with drift, then daily vol-scale.
+
+    TLT is ~17-duration — this is the long-duration variant of 60/40, not the
+    Agg (~6-duration) institutional standard. Vol-scaled to the common target
+    so its drawdowns are comparable with the other overlays.
+    """
+    params = params or StrategyParams()
+    target = np.array([0.60, 0.40])
+    rets = _asset_returns(prices)
+    spy_ret = rets["SPY"].to_numpy()
+    tlt_ret = rets["TLT"].to_numpy()
+
     rebal_dates = _last_trading_day_of_month(prices.index)
     rebal_mask = prices.index.isin(rebal_dates)
 
     n = len(prices)
-    w_start = np.zeros((n, 2))   # weights at start of each day
-    w_start[0] = target          # initial allocation on day 0
-    port_ret = np.zeros(n)
+    w_start = np.zeros((n, 2))
+    w_start[0] = target
+    unlev_ret = np.zeros(n)
+    w_close = np.zeros((n, 2))
 
     for t in range(n):
         r = np.array([spy_ret[t], tlt_ret[t]])
-        port_ret[t] = float(w_start[t] @ r)  # today's return = today's start weights @ today's returns
-        # End-of-day weights: either drift from start-of-day, or reset at close if rebal day.
+        unlev_ret[t] = float(w_start[t] @ r)
         if rebal_mask[t]:
-            w_end = target.copy()  # rebalanced at close => next day starts at target
+            w_end = target.copy()
         else:
-            w_end = w_start[t] * (1.0 + r) / (1.0 + port_ret[t])
+            denom = 1.0 + unlev_ret[t]
+            w_end = w_start[t] * (1.0 + r) / denom if denom != 0 else w_start[t].copy()
+        w_close[t] = w_end
         if t + 1 < n:
-            w_start[t + 1] = w_end  # tomorrow's start weights = today's end weights
+            w_start[t + 1] = w_end
 
-    daily_returns = pd.Series(port_ret, index=prices.index,
-                              name=STRATEGY_LABELS["sixty_forty"])
-    exposures = pd.DataFrame(w_start, index=prices.index, columns=["SPY", "TLT"])
-    return daily_returns, exposures
+    # Signal at close t: unlevered end-of-day weights × vol-scale from returns
+    # through t. A single apply_lag then maps close-t → return on t+lag.
+    w_signal = pd.DataFrame(w_close, index=prices.index, columns=["SPY", "TLT"])
+    unlev_series = pd.Series(unlev_ret, index=prices.index)
+    rv = _realized_vol(unlev_series, params.vol_window)
+    lev = apply_tolerance_band(
+        (params.vol_target / rv).clip(upper=params.exposure_cap),
+        params.vol_tolerance,
+    )
+    w = apply_lag(w_signal.mul(lev, axis=0), params.signal_lag)
+
+    port = portfolio_returns(w, rets, rf)
+    exposures = w.copy()
+    exposures["Cash"] = 1.0 - exposures[["SPY", "TLT"]].sum(axis=1)
+    return port.rename(STRATEGY_LABELS["sixty_forty"]), exposures
 
 
 # ---------------------------------------------------------------------------
-# Strategy 3 — Vol-Targeted SPY
+# Strategy 3 — Vol-Targeted SPY (daily)
 # ---------------------------------------------------------------------------
 
 def vol_targeted_spy(
     prices: pd.DataFrame,
-    target_vol: float = 0.10,
-    vol_window: int = 60,
-    exposure_cap: float = 1.5,
+    rf: pd.Series,
+    params: StrategyParams | None = None,
 ) -> tuple[pd.Series, pd.DataFrame]:
-    """Target 10% annualized vol via inverse-vol scaling, capped at 1.5x.
+    """Daily inverse-vol scaling of SPY to the target, capped.
 
-    Exposure is set on the last trading day of each month from the trailing
-    60-day realized vol of SPY, and held constant for the entire next month.
+    This is the live risk-control-index convention (short window, daily
+    rebalance with a tolerance band), not the monthly-and-hold Moreira–Muir
+    academic version.
     """
-    spy_ret = prices["SPY"].pct_change()
-    # Annualized realized vol from a rolling 60-day window of daily returns.
-    realized_vol = spy_ret.rolling(vol_window).std() * np.sqrt(TRADING_DAYS_PER_YEAR)
+    params = params or StrategyParams()
+    rets = _asset_returns(prices)
+    spy_ret = rets["SPY"]
+    rv = _realized_vol(spy_ret, params.vol_window)
+    raw = (params.vol_target / rv).clip(upper=params.exposure_cap)
+    exposure = apply_tolerance_band(raw, params.vol_tolerance)
+    w = apply_lag(pd.DataFrame({"SPY": exposure}), params.signal_lag)
 
-    # Snapshot vol on each month's last trading day.
-    me_dates = _last_trading_day_of_month(prices.index)
-    monthly_vol = realized_vol.reindex(me_dates)
-    monthly_exposure = (target_vol / monthly_vol).clip(upper=exposure_cap)
-
-    # Forward-fill month-end exposure to all daily dates (carries between rebals),
-    # then shift(1) so today's return uses the exposure set at the prior close.
-    daily_exposure = monthly_exposure.reindex(prices.index, method="ffill")
-    daily_exposure = daily_exposure.shift(1).fillna(0.0)  # pre-signal: hold cash
-
-    daily_returns = (daily_exposure * spy_ret.fillna(0.0)).rename(
-        STRATEGY_LABELS["vol_targeted_spy"]
-    )
-    exposures = pd.DataFrame({
-        "SPY": daily_exposure,
-        "Cash": 1.0 - daily_exposure,  # cash leg earns 0% by convention
-    })
-    return daily_returns, exposures
+    port = portfolio_returns(w, rets, rf)
+    exposures = w.copy()
+    exposures["Cash"] = 1.0 - exposures["SPY"]
+    return port.rename(STRATEGY_LABELS["vol_targeted_spy"]), exposures
 
 
 # ---------------------------------------------------------------------------
-# Strategy 4 — Trend-Following SPY (10-month SMA filter)
+# Strategy 4 — Trend-Following SPY (SMA filter, vol-scaled when invested)
 # ---------------------------------------------------------------------------
 
-def trend_following_spy(prices: pd.DataFrame) -> tuple[pd.Series, pd.DataFrame]:
-    """Hold 100% SPY when month-end price > 10-month SMA, else 0% (cash).
+def trend_following_spy(
+    prices: pd.DataFrame,
+    rf: pd.Series,
+    params: StrategyParams | None = None,
+) -> tuple[pd.Series, pd.DataFrame]:
+    """Binary SMA filter on month-end closes, vol-scaled when invested.
 
-    Signal computed at close of month-end t applies to every day in month t+1.
-    First 10 months hold 0% (insufficient history for the SMA).
+    Signal at month-end t applies (after lag) until the next month-end signal.
+    When the filter is off, the book is 100% cash earning rf. When on, exposure
+    equals the daily vol-scale (same target/window/cap as the other overlays).
     """
+    params = params or StrategyParams()
+    rets = _asset_returns(prices)
     spy = prices["SPY"]
     me_dates = _last_trading_day_of_month(prices.index)
     monthly_px = spy.reindex(me_dates)
-    sma10 = monthly_px.rolling(10).mean()
-    monthly_signal = (monthly_px > sma10).astype(float)
-    monthly_signal[sma10.isna()] = 0.0  # explicit zero during 10-month SMA burn-in
+    sma = monthly_px.rolling(params.sma_months).mean()
+    monthly_signal = (monthly_px > sma).astype(float)
+    monthly_signal[sma.isna()] = 0.0  # burn-in → cash
 
-    # Forward-fill month-end signal to daily, then shift so signal at close of t
-    # applies to t+1 onward (no peeking into close-of-day t for day-t exposure).
+    # Forward-fill month-end signal to daily closes (still unlagged).
     daily_signal = monthly_signal.reindex(prices.index, method="ffill")
-    daily_signal = daily_signal.shift(1).fillna(0.0)
 
-    spy_ret = spy.pct_change().fillna(0.0)
-    daily_returns = (daily_signal * spy_ret).rename(
-        STRATEGY_LABELS["trend_following_spy"]
+    spy_ret = rets["SPY"]
+    rv = _realized_vol(spy_ret, params.vol_window)
+    scale = apply_tolerance_band(
+        (params.vol_target / rv).clip(upper=params.exposure_cap),
+        params.vol_tolerance,
     )
-    exposures = pd.DataFrame({
-        "SPY": daily_signal,
-        "Cash": 1.0 - daily_signal,
-    })
-    return daily_returns, exposures
+    exposure = daily_signal * scale
+    w = apply_lag(pd.DataFrame({"SPY": exposure}), params.signal_lag)
+
+    port = portfolio_returns(w, rets, rf)
+    exposures = w.copy()
+    exposures["Cash"] = 1.0 - exposures["SPY"]
+    return port.rename(STRATEGY_LABELS["trend_following_spy"]), exposures
 
 
 # ---------------------------------------------------------------------------
-# Strategy 5 — Risk Parity SPY/TLT (inverse-vol, no leverage)
+# Strategy 5 — Inverse-Vol SPY/TLT, levered to vol target
 # ---------------------------------------------------------------------------
 
 def risk_parity_sptlt(
     prices: pd.DataFrame,
-    vol_window: int = 60,
+    rf: pd.Series,
+    params: StrategyParams | None = None,
 ) -> tuple[pd.Series, pd.DataFrame]:
-    """Inverse-vol weights, normalized so weights sum to 1 (no leverage).
+    """Monthly inverse-vol (two-asset ERC) weights, levered daily to vol target.
 
-    Recomputed at close of each month-end from trailing 60-day realized vol;
-    held constant for the next month. Today's return uses weights set at the
-    prior month-end close (.shift(1) lag).
+    For two assets, equal-risk-contribution ⇒ w_i ∝ 1/σ_i, independent of
+    correlation. ERC weights are set on the last trading day of each month
+    (held between rebalances — no drift model; hard reset), then scaled each
+    day by leverage = target_vol / realized_vol(unlevered book), paying rf on
+    the borrowed sleeve when leverage > 1. A relative tolerance band dampens
+    leverage churn.
     """
-    rets = prices.pct_change()  # DataFrame with SPY, TLT
-    realized_vol = rets.rolling(vol_window).std() * np.sqrt(TRADING_DAYS_PER_YEAR)
+    params = params or StrategyParams()
+    rets = _asset_returns(prices)
+    rv = rets.rolling(params.vol_window).std(ddof=1) * np.sqrt(TRADING_DAYS_PER_YEAR)
+    inv = 1.0 / rv
+    w_erc_daily = inv.div(inv.sum(axis=1), axis=0)
 
+    # Snapshot ERC weights on month-ends; hold flat between rebalances.
     me_dates = _last_trading_day_of_month(prices.index)
-    monthly_vol = realized_vol.reindex(me_dates)
-    inv_vol = 1.0 / monthly_vol
-    monthly_w = inv_vol.div(inv_vol.sum(axis=1), axis=0)  # rows sum to 1 (fully invested)
+    w_me = w_erc_daily.reindex(me_dates)
+    w_erc = w_me.reindex(prices.index, method="ffill")
 
-    # Forward-fill to daily, then shift so today's return uses prior-close weights.
-    daily_w = monthly_w.reindex(prices.index, method="ffill")
-    daily_w = daily_w.shift(1).fillna(0.0)
+    unlev = (w_erc * rets).sum(axis=1)
+    book_vol = _realized_vol(unlev, params.vol_window)
+    lev = apply_tolerance_band(
+        (params.vol_target / book_vol).clip(upper=params.exposure_cap),
+        params.vol_tolerance,
+    )
+    w_signal = w_erc.mul(lev, axis=0)
+    w = apply_lag(w_signal, params.signal_lag)
 
-    port_ret = (daily_w * rets.fillna(0.0)).sum(axis=1)
-    daily_returns = port_ret.rename(STRATEGY_LABELS["risk_parity_sptlt"])
-    return daily_returns, daily_w
+    port = portfolio_returns(w, rets, rf)
+    exposures = w.copy()
+    exposures["Cash"] = 1.0 - exposures[["SPY", "TLT"]].sum(axis=1)
+    return port.rename(STRATEGY_LABELS["risk_parity_sptlt"]), exposures
 
 
 # ---------------------------------------------------------------------------
 # Aggregator
 # ---------------------------------------------------------------------------
 
-ALL_STRATEGIES: dict[str, Callable[[pd.DataFrame], tuple[pd.Series, pd.DataFrame]]] = {
+StrategyFn = Callable[
+    [pd.DataFrame, pd.Series, StrategyParams],
+    tuple[pd.Series, pd.DataFrame],
+]
+
+ALL_STRATEGIES: dict[str, StrategyFn] = {
     "buy_and_hold_spy":    buy_and_hold_spy,
     "sixty_forty":         sixty_forty,
     "vol_targeted_spy":    vol_targeted_spy,
@@ -213,71 +400,45 @@ ALL_STRATEGIES: dict[str, Callable[[pd.DataFrame], tuple[pd.Series, pd.DataFrame
 
 def run_all_strategies(
     prices: pd.DataFrame,
+    rf: pd.Series,
+    params: StrategyParams | None = None,
+    truncate: bool = True,
 ) -> dict[str, tuple[pd.Series, pd.DataFrame]]:
-    """Run every strategy with default parameters.
-
-    Returns a dict keyed by display label, each value a (returns, exposures) tuple.
-    """
+    """Run every strategy. Optionally truncate to the common post-burn-in start."""
+    params = params or StrategyParams()
+    start = common_start_date(prices, params) if truncate else None
     out: dict[str, tuple[pd.Series, pd.DataFrame]] = {}
     for fn_name, fn in ALL_STRATEGIES.items():
-        ret, exp = fn(prices)
+        ret, exp = fn(prices, rf, params)
+        if start is not None:
+            ret, exp = truncate_to_common_start(ret, exp, start)
         out[STRATEGY_LABELS[fn_name]] = (ret, exp)
     return out
 
 
-# ---------------------------------------------------------------------------
-# Verification
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    # Sanity bands per spec (±3% around the central estimate).
-    SANITY_BANDS: dict[str, tuple[float, float]] = {
-        "Buy & Hold SPY":      (0.07, 0.14),  # ~10-11%
-        "60/40 SPY/TLT":       (0.04, 0.11),  # ~7-8%
-        "Vol-Targeted SPY":    (0.04, 0.12),  # ~7-9%
-        "Trend-Following SPY": (0.04, 0.12),  # ~7-9%
-        "Inverse-Vol SPY/TLT": (0.03, 0.11),  # ~6-8%
-    }
-
-    prices = load_prices()
-    results = run_all_strategies(prices)
-
-    print()
-    print(f"{'Strategy':<22}  {'Ann. Return':>12}  {'Ann. Vol':>10}  "
-          f"{'NaN after d60':>14}  {'Sanity':>8}")
-    print("-" * 78)
-
-    failures: list[tuple[str, float, float, float]] = []
-    for label, (ret, exp) in results.items():
-        n_years = len(ret) / TRADING_DAYS_PER_YEAR
-        ann_ret = (1.0 + ret).prod() ** (1.0 / n_years) - 1.0
-        ann_vol = ret.std() * np.sqrt(TRADING_DAYS_PER_YEAR)
-        n_nans = int(ret.iloc[60:].isna().sum())
-        lo, hi = SANITY_BANDS[label]
-        ok = lo <= ann_ret <= hi
-        flag = "OK" if ok else "OUT"
-        print(f"{label:<22}  {ann_ret:>11.2%}  {ann_vol:>9.2%}  "
-              f"{n_nans:>14d}  {flag:>8}")
-        if not ok:
-            failures.append((label, ann_ret, lo, hi))
-
-    print()
-    for label, (ret, exp) in results.items():
-        print(f"\n--- {label} ---")
-        print("returns head(5):")
-        print(ret.head().to_string())
-        print("returns tail(5):")
-        print(ret.tail().to_string())
-        print("exposures tail(3):")
-        print(exp.tail(3).to_string())
-
-    if failures:
-        print("\n" + "!" * 78)
-        print("STRATEGY VALIDATION FAILED — STOP AND AUDIT BEFORE PROCEEDING")
-        print("!" * 78)
-        for label, val, lo, hi in failures:
-            print(f"  {label}: annualized return {val:.2%} outside band "
-                  f"[{lo:.0%}, {hi:.0%}]")
-        raise SystemExit(1)
-    else:
-        print("\nAll five strategies within ±3% sanity bands. Phase 2 verification PASSED.")
+def options_benchmark_returns(
+    levels: pd.DataFrame,
+    rf: pd.Series,
+    start: pd.Timestamp | None = None,
+) -> dict[str, tuple[pd.Series, pd.DataFrame]]:
+    """Buy-and-hold returns for each CBOE options benchmark column."""
+    from config import OPTIONS_LABELS
+    out: dict[str, tuple[pd.Series, pd.DataFrame]] = {}
+    for col in levels.columns:
+        px = levels[col].dropna()
+        if start is not None:
+            px = px.loc[start:]
+        if len(px) < 2:
+            continue
+        r = px.pct_change().fillna(0.0)
+        # Align rf; treat as fully invested single-asset book.
+        rf_aligned = rf.reindex(r.index).ffill().fillna(0.0)
+        w = pd.DataFrame({col: 1.0}, index=r.index)
+        # Options indices are already total-return; don't add a second cash leg.
+        # Report the raw index return (fully invested). Excess Sharpe uses rf later.
+        port = r.rename(OPTIONS_LABELS.get(col, col))
+        exposures = w.copy()
+        exposures["Cash"] = 0.0
+        out[OPTIONS_LABELS.get(col, col)] = (port, exposures)
+        _ = rf_aligned  # reserved for excess metrics downstream
+    return out

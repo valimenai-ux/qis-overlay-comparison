@@ -1,16 +1,23 @@
 # QIS Defensive Overlay Comparison
 
-A local Streamlit tool comparing five canonical defensive overlay strategies on US equity and bond data across six historical stress periods.
+A local Streamlit tool comparing defensive overlay rules on US equity and bond
+data across historical stress periods — including recent whipsaws — against
+CBOE options benchmarks (PPUT / CLL / CLLZ).
+
+Desk framing: cash earns the 3m T-bill, leverage pays it, Sharpe is excess,
+overlays share a common ex-ante vol target, vol-targeting rebalances daily,
+every strategy starts after the longest burn-in, and turnover / flat costs are
+on the metrics table.
 
 ## Installation
 
 ```bash
-python -m venv venv
+python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Requires Python 3.10+ (developed against 3.13).
+Requires Python 3.10+ (developed against 3.12/3.13).
 
 ## Usage
 
@@ -18,98 +25,139 @@ Requires Python 3.10+ (developed against 3.13).
 streamlit run app.py
 ```
 
-The app opens in a browser at `http://localhost:8501`. On first run it fetches SPY/TLT adjusted-close prices from yfinance and caches them as `data/prices.parquet`. Subsequent runs load from cache. Delete the parquet file to force a refresh.
+Opens at `http://localhost:8501`. On first run (or `refresh=True`) the loaders
+fetch SPY/TLT and `^IRX` via yfinance and PPUT/CLL/CLLZ from CBOE's published
+CSV history, then cache under `data/`. Subsequent runs load from cache. Delete
+the parquet files (or call `data_loader.refresh_all_caches()`) to force a refresh.
+A `data/provenance.json` records SHA-256 hashes and a UTC timestamp after refresh.
+
+```bash
+pytest tests/ -v
+```
 
 ## Strategies
 
-All strategies rebalance monthly on the last actual trading day of each calendar month. All signals computed at close of day t are applied to day t+1's return via an explicit one-day lag. Returns are simple arithmetic. Cash earns 0%.
+All overlay signals computed at close of day t are applied to day t+`lag`'s
+return. `lag=1` is the index convention; `lag=2` (sidebar toggle) is the more
+conservative trade-next-day convention. Returns are simple arithmetic. Cash
+earns the 3m T-bill (`^IRX`); exposure above 1 pays it:
+
+```
+r_port = rf + Σ w_i (r_i − rf)
+```
+
+Buy & Hold SPY is left **unscaled** as the unmanaged reference. The four
+overlays are held to a common ex-ante vol target (default 10%) so drawdowns
+are comparable.
 
 ### Buy & Hold SPY
-**Target / parameters:** 100% SPY at all times.
-**Signal:** none.
-**Formula:** `r_t = SPY_return_t`.
-**Rebalance:** N/A.
-**Data:** SPY adjusted close.
-**Note:** Reference baseline. No overlay applied.
+**Target:** 100% SPY at all times. **Not vol-scaled.** Reference baseline.
 
-### 60/40 SPY/TLT
-**Target weights:** 60% SPY, 40% TLT.
-**Signal:** none (calendar rebalance).
-**Formula:** at each month-end, weights → (0.60, 0.40); between rebalances weights drift with realized returns; daily portfolio return = `w_{t-1} · r_t`.
-**Rebalance:** Monthly, last trading day.
-**Data:** SPY/TLT adjusted close.
-**Note:** This is a balanced portfolio, not a defensive overlay; included as a static-allocation benchmark.
+### 60/40 Long-Duration
+**Target weights:** 60% SPY, 40% TLT, rebalanced on the last actual trading day
+of each month; weights drift between rebalances. A daily vol-scale is then
+applied so the book shares the common risk budget.
+**Note:** TLT is ~17-duration. This is the **long-duration** variant of 60/40,
+not the Agg (~6) institutional standard — it flatters 2008/2020 and crushes 2022.
 
 ### Vol-Targeted SPY
-**Target volatility:** 10% annualized.
-**Realized vol window:** 60 trading days.
-**Exposure cap:** 1.5×.
-**Signal:** `realized_vol_{t-1} = std(returns_{t-60:t-1}) × √252`.
-**Formula:** `exposure_t = min(0.10 / realized_vol_{t-1}, 1.5)`.
-**Rebalance:** Monthly, last trading day (exposure held constant for the next month).
-**Data:** SPY adjusted close.
-**Note:** Cash leg `(1 − exposure)` assumed to earn 0%; in production this would earn the T-bill rate. The 1.5× cap binds in only ~1% of month-ends in the current sample.
+**Target / window / cap:** sidebar defaults (10% / 20d / 1.5×).
+**Rebalance:** **daily** off trailing realized vol (live risk-control-index
+convention — not the monthly-and-hold Moreira–Muir academic version).
+**Formula:** `exposure_t = min(target / realized_vol_t, cap)`, applied after the
+signal lag. Cash earns rf; exposure above 1 pays rf.
 
 ### Trend-Following SPY
-**Signal window:** 10-month simple moving average of month-end SPY closes.
-**Formula:** if `close_t > SMA10_t` → `exposure_{t+1} = 1`; else 0.
-**Rebalance:** Monthly, last trading day (binary signal applied to the entire next month).
-**Data:** SPY adjusted close (month-end).
-**Note:** First 10 months hold 0% (insufficient history). Cash earns 0%.
+**Signal:** month-end close ≷ N-month SMA (sidebar, default 10). When on,
+exposure equals the daily vol-scale; when off, 100% cash earning rf.
+**Burn-in:** first N month-ends hold cash. The common sample start is set
+*after* this burn-in so unequal starts do not distort rankings.
 
 ### Inverse-Vol SPY/TLT
-**Vol window:** 60 trading days.
-**Signal:** `σ_i,t-1 = std(returns_i,{t-60:t-1}) × √252`.
-**Formula:** `w_i,t = (1/σ_i,t-1) / Σ_j (1/σ_j,t-1)`; weights sum to 1 (fully invested, no leverage).
-**Rebalance:** Monthly, last trading day.
-**Data:** SPY/TLT adjusted close.
-**Note:** This is **not** academic risk parity. True risk parity equalizes marginal risk contributions using the full covariance matrix and is sensitive to correlation. This implementation ignores SPY-TLT correlation, which has ranged from -0.85 to +0.44 in this sample.
+**Weights:** inverse-vol, normalized to sum to 1, reset on the last trading day
+of each month.
+**Two-asset identity:** for two assets, equal-risk-contribution weights are
+exactly inverse-vol (`w₁σ₁ = w₂σ₂`), **independent of correlation**. What
+separates this from production risk parity is leverage to a vol target and its
+funding cost — not a covariance matrix.
+**Leverage:** daily scale of the ERC book to the vol target (relative tolerance
+band); borrowed sleeve pays rf.
 
-## Stress Periods
+## Options benchmarks
 
-The tool reports cumulative return, max drawdown, and recovery days within each of:
+CBOE published total-return indices, loaded from CBOE's CDN:
+
+- **PPUT** — 5% OTM put protection, rolled monthly
+- **CLL** — collar
+- **CLLZ** — zero-cost put-spread collar
+
+Included so the desk question — "is the exposure rule cheaper than buying the
+put?" — sits on the same screen as the rules.
+
+## Stress periods
+
+Cumulative return, max drawdown, and recovery days within:
 
 - 2008 Global Financial Crisis (2007-10-01 → 2009-03-31)
 - 2011 Eurozone (2011-07-01 → 2011-10-31)
-- 2015–16 China (2015-08-01 → 2016-02-29)
+- 2015–16 China (**opens at the May 2015 SPY peak**, not August)
 - 2018 Q4 Selloff (2018-10-01 → 2018-12-31)
 - 2020 COVID (2020-02-01 → 2020-04-30)
 - 2022 Rates Shock (2022-01-01 → 2022-10-31)
+- **2024 Yen Carry** (2024-07-31 → 2024-08-16) — VIX 65 intraday whipsaw
+- **2025 Tariff Shock** (2025-04-02 → 2025-04-11) — two −5% days then the
+  largest up day since 2008
 
-**Recovery Days** is the number of trading days from the deepest trough within the window back to the in-window prior peak. The trough is identified strictly within the stress window, but the recovery search extends past the window's end date using the full forward history, capped at 504 trading days (~2 years). Cells display "Not recovered" when the strategy did not return to the in-window prior peak within the cap.
+**Recovery Days** is trading days from the deepest trough within the window
+back to the in-window prior peak. The trough is identified inside the window;
+the recovery search extends past the window's end, capped at 504 trading days
+(~2 years).
 
-## Data Sources
+Sample metrics also report left-tail checks: down capture, down-month beta,
+and average return in worst-decile SPY months.
 
-- SPY and TLT adjusted-close prices via [yfinance](https://github.com/ranaroussi/yfinance).
-- `auto_adjust=True` is used, so prices are split- and dividend-adjusted (dividends are reinvested into the price series).
-- Cached locally as a parquet file (`data/prices.parquet`). Re-fetched only when the cache is missing or `refresh=True` is passed to `data_loader.load_prices`.
+## Costs and turnover
+
+One-way annual turnover is on the metrics table. Net returns deduct a flat
+one-way cost of ~2 bp for SPY and ~2.5 bp for TLT. No TCA model.
+
+## Data sources & provenance
+
+- SPY / TLT adjusted close via [yfinance](https://github.com/ranaroussi/yfinance)
+  (`auto_adjust=True`). **Demo-grade:** scraped, unlicensed, no audit trail;
+  Yahoo's adjusted history can be silently revised; ETF fees and tracking are
+  embedded. For anything client-adjacent use a licensed S&P 500 TR index, a
+  Treasury index or futures roll, and cash from FRED.
+- Cash: yfinance `^IRX` (CBOE 13-week T-bill yield), converted to a daily
+  simple rate as `(y/100)/252`.
+- Options: CBOE published CSV history (PPUT / CLL / CLLZ).
+- Caches live under `data/`. `data/provenance.json` records SHA-256 + UTC
+  timestamp after `refresh_all_caches()`.
 
 ## Limitations
 
-- **Sample period begins 2003-01-01** to coincide with TLT inception, excluding the 1999–2002 dot-com bust. Including that period would flatter trend-following (which shines in trending bear markets) and modestly hurt the other overlays. SPY buy-and-hold over 1999-01-01 → 2026-05-13 returns ~8.7% annualized vs ~11.6% over the active 2003-onwards window.
-- **The "Inverse-Vol SPY/TLT" strategy is naive inverse-volatility weighting and is NOT academic risk parity.** It does not use the covariance matrix and is exposed to regime breaks in the SPY-TLT correlation (most notably 2022).
-- No transaction costs.
-- No slippage.
-- No borrow costs.
-- No leverage funding cost.
+- Sample begins after the longest burn-in (trend SMA), not at TLT inception.
+- Demo-grade market data (see above).
+- Flat bp costs, not a TCA model.
 - No tax effects.
-- Single-asset universe per overlay (vol-targeted and trend-following are SPY-only; 60/40 and inverse-vol are SPY/TLT only).
-- Monthly rebalancing only — no intra-month rebalancing variants tested.
-- Strategy parameters are textbook defaults (60-day vol window, 10-month SMA, 10% vol target, 60/40 weights, 1.5× cap). Not robustness-tested across alternative parameter values.
-- Sharpe ratio uses 0% risk-free rate (excess-over-zero), not a true risk-adjusted measure. In production, use a 3-month T-bill rate.
-- Strategies hold 0% during the 60-day vol-window burn-in (~Jan-March 2003 for vol-targeted and inverse-vol) and during the 10-month SMA burn-in (Jan-Oct 2003 for trend-following). This is a quiet opportunity-cost drag at the start of the sample.
+- Single-asset (or two-asset) universe per overlay.
+- Sidebar parameterises the main knobs and ships a small SMA × vol-window
+  sensitivity grid; that is not a full robustness study.
+- Buy & Hold is intentionally unscaled; overlay vols cluster near the target
+  (trend undershoots while in cash).
 
-## File Layout
+## File layout
 
 ```
 qis-overlay-comparison/
 ├── app.py            Streamlit UI
-├── config.py         Constants: tickers, paths, stress windows, strategy labels
-├── data_loader.py    yfinance fetch + parquet cache
-├── strategies.py     Five strategy implementations
+├── config.py         Constants: tickers, paths, stress windows, labels, defaults
+├── data_loader.py    yfinance + CBOE fetch, parquet cache, provenance
+├── strategies.py     Five strategy implementations + options helpers
 ├── metrics.py        Pure performance-metric functions and table builders
+├── tests/            pytest (incl. no-lookahead)
 ├── requirements.txt
-├── data/             Parquet cache lives here
+├── data/             Parquet caches + provenance.json
 └── .streamlit/
     └── config.toml   Theme colors
 ```
