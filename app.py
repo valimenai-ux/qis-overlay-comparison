@@ -380,7 +380,7 @@ with tab_stress:
         styler = styler.background_gradient(
             cmap=RBC_DIVERGING, vmin=-0.50, vmax=0.0, subset=dd_cols
         )
-        st.dataframe(styler, use_container_width=True)
+        st.dataframe(styler, width="stretch")
         st.caption(
             "Recovery Days: trading days from the deepest trough within the "
             "window back to that in-window prior peak. Recovery search extends "
@@ -433,7 +433,7 @@ with tab_equity:
             hovermode="x unified",
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
         )
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
 # ---------------- Tab 3: Drawdowns ----------------
 with tab_dd:
@@ -499,7 +499,7 @@ with tab_dd:
             hovermode="x unified",
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
         )
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
 # ---------------- Tab 4: Sample Metrics (date-range driven) ----------------
 with tab_sample:
@@ -526,7 +526,7 @@ with tab_sample:
             styler = styler.background_gradient(
                 cmap=RBC_DIVERGING, vmin=0.0, vmax=1.5, subset=["Sharpe (excess)"]
             )
-        st.dataframe(styler, use_container_width=True)
+        st.dataframe(styler, width="stretch")
         st.caption(
             "Sharpe is excess over ^IRX. Net return deducts flat one-way costs "
             f"(SPY {2:.0f}bp / TLT {2.5:g}bp). Turnover is one-way annualised. "
@@ -578,7 +578,7 @@ with tab_sens:
     )
     st.dataframe(
         grid.style.format("{:.2f}"),
-        use_container_width=True,
+        width="stretch",
     )
 
 # ---------------------------------------------------------------------------
