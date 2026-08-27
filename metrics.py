@@ -3,12 +3,10 @@
 Conventions:
 - Returns are simple arithmetic daily returns (a pd.Series).
 - Annualization uses TRADING_DAYS_PER_YEAR = 252 (geometric for return).
+- Sharpe is always computed on *excess* returns (r − rf) unless rf is omitted.
 - Drawdowns are computed against the running peak of the cumulative return
   series; for stress-period sub-slices the running peak resets at the
-  first date in the slice (so "starting from the high at the start of the
-  window" is naturally enforced).
-- Sharpe uses rf=0.0 by default; this is excess-over-zero, NOT a true
-  risk-adjusted measure (in production use a 3-month T-bill).
+  first date in the slice.
 """
 
 from __future__ import annotations
@@ -17,6 +15,7 @@ import numpy as np
 import pandas as pd
 
 from config import TRADING_DAYS_PER_YEAR
+from strategies import one_way_turnover, transaction_costs
 
 
 # ---------------------------------------------------------------------------
@@ -41,25 +40,24 @@ def annualized_vol(returns: pd.Series) -> float:
     return float(r.std(ddof=1)) * np.sqrt(TRADING_DAYS_PER_YEAR)
 
 
-def sharpe(returns: pd.Series, rf: float = 0.0) -> float:
-    """Sharpe = (ann_return - rf) / ann_vol.
+def sharpe_excess(returns: pd.Series, rf: pd.Series) -> float:
+    """Sharpe on excess returns: ann_mean(r − rf) / ann_vol(r − rf).
 
-    rf=0.0 by default: this is excess-over-zero Sharpe, NOT a true risk-
-    adjusted measure. In production use the 3-month T-bill rate.
+    Every number on a desk is quoted in excess-return terms. Do not pass rf=0
+    "for convenience" — that silently misstates strategies with a cash leg.
     """
-    av = annualized_vol(returns)
-    if not np.isfinite(av) or av == 0:
+    excess = (returns - rf.reindex(returns.index).fillna(0.0)).dropna()
+    if len(excess) < 2:
         return float("nan")
-    return (annualized_return(returns) - rf) / av
+    vol = float(excess.std(ddof=1)) * np.sqrt(TRADING_DAYS_PER_YEAR)
+    if not np.isfinite(vol) or vol == 0:
+        return float("nan")
+    mu = float(excess.mean()) * TRADING_DAYS_PER_YEAR
+    return mu / vol
 
 
 def max_drawdown(returns: pd.Series) -> float:
-    """Worst peak-to-trough drawdown over the series. Returns a non-positive float.
-
-    For a sub-slice (e.g. a stress window), the cummax starts at the first
-    observation, so DD is naturally measured against the high reached within
-    the slice — never against a peak from before the slice begins.
-    """
+    """Worst peak-to-trough drawdown. Returns a non-positive float."""
     r = returns.dropna()
     if len(r) == 0:
         return float("nan")
@@ -76,29 +74,66 @@ def calmar(returns: pd.Series) -> float:
     return annualized_return(returns) / abs(mdd)
 
 
-def recovery_days(returns: pd.Series) -> int | None:
-    """Trading days from the deepest trough within the window back to its
-    prior peak. Shallower intermediate drawdowns within the same window
-    are not separately counted.
+def annualized_turnover(weights: pd.DataFrame) -> float:
+    """One-way annual turnover = sum(daily one-way) / n_years."""
+    if weights is None or len(weights) < 2:
+        return float("nan")
+    daily = one_way_turnover(weights)
+    n_years = len(daily) / TRADING_DAYS_PER_YEAR
+    if n_years <= 0:
+        return float("nan")
+    return float(daily.sum()) / n_years
 
-    Returns None if the series never recovers to that prior peak before
-    the last observation.
-    """
-    r = returns.dropna()
-    if len(r) == 0:
-        return None
-    cum = (1.0 + r).cumprod()
-    running_max = cum.cummax()
-    dd = cum / running_max - 1.0
-    trough_pos = int(dd.values.argmin())
-    prior_peak_level = float(running_max.iloc[trough_pos])
-    # Look for the first date AFTER the trough where cumulative recovers to peak.
-    post = cum.iloc[trough_pos + 1:]
-    recovered = post[post >= prior_peak_level]
-    if len(recovered) == 0:
-        return None
-    recovery_pos = cum.index.get_loc(recovered.index[0])
-    return int(recovery_pos - trough_pos)  # trading-day count, trough -> recovery
+
+def net_returns(returns: pd.Series, weights: pd.DataFrame) -> pd.Series:
+    """Gross strategy returns minus flat one-way transaction costs."""
+    costs = transaction_costs(weights).reindex(returns.index).fillna(0.0)
+    return returns - costs
+
+
+# ---------------------------------------------------------------------------
+# Conditional / left-tail stats
+# ---------------------------------------------------------------------------
+
+def down_capture(strategy: pd.Series, benchmark: pd.Series) -> float:
+    """Sum of strategy returns on benchmark-down days / sum of benchmark-down returns."""
+    aligned = pd.concat(
+        [strategy.rename("s"), benchmark.rename("b")], axis=1, join="inner"
+    ).dropna()
+    down = aligned[aligned["b"] < 0]
+    denom = float(down["b"].sum())
+    if denom == 0:
+        return float("nan")
+    return float(down["s"].sum()) / denom
+
+
+def beta_in_down_months(strategy: pd.Series, benchmark: pd.Series) -> float:
+    """OLS beta of monthly strategy returns vs benchmark in negative-benchmark months."""
+    s_m = (1.0 + strategy).resample("ME").prod() - 1.0
+    b_m = (1.0 + benchmark).resample("ME").prod() - 1.0
+    aligned = pd.concat([s_m.rename("s"), b_m.rename("b")], axis=1, join="inner").dropna()
+    down = aligned[aligned["b"] < 0]
+    if len(down) < 3:
+        return float("nan")
+    cov = float(np.cov(down["s"], down["b"], ddof=1)[0, 1])
+    var = float(down["b"].var(ddof=1))
+    if var == 0:
+        return float("nan")
+    return cov / var
+
+
+def worst_decile_spy_month_return(
+    strategy: pd.Series,
+    spy: pd.Series,
+) -> float:
+    """Average strategy monthly return in the worst-decile SPY months."""
+    s_m = (1.0 + strategy).resample("ME").prod() - 1.0
+    spy_m = (1.0 + spy).resample("ME").prod() - 1.0
+    aligned = pd.concat([s_m.rename("s"), spy_m.rename("spy")], axis=1, join="inner").dropna()
+    if len(aligned) < 10:
+        return float("nan")
+    cutoff = aligned["spy"].quantile(0.10)
+    return float(aligned.loc[aligned["spy"] <= cutoff, "s"].mean())
 
 
 # ---------------------------------------------------------------------------
@@ -106,11 +141,7 @@ def recovery_days(returns: pd.Series) -> int | None:
 # ---------------------------------------------------------------------------
 
 def _stress_total_return(returns: pd.Series) -> float:
-    """Cumulative simple return over the entire (already-sliced) series.
-
-    NOT annualized — the spec is explicit that short stress windows must
-    report actual cumulative return, not an annualized projection.
-    """
+    """Cumulative simple return over the (already-sliced) series. NOT annualized."""
     r = returns.dropna()
     if len(r) == 0:
         return float("nan")
@@ -118,7 +149,6 @@ def _stress_total_return(returns: pd.Series) -> float:
 
 
 def _slice_to_period(returns: pd.Series, start: str, end: str) -> pd.Series:
-    """Return the sub-series with index in [start, end] inclusive."""
     return returns.loc[start:end]
 
 
@@ -128,19 +158,7 @@ def _recovery_days_extended(
     window_end: str,
     cap_days: int = 504,
 ) -> int | None:
-    """Trough is identified WITHIN the stress window; recovery to that
-    in-window prior peak is then searched across the full forward history,
-    capped at `cap_days` trading days past the trough (504 ≈ 2 years).
-
-    Returns None if the series never recovers to its in-window prior peak
-    within `cap_days` trading days of the trough.
-
-    This differs from the pure-windowed `recovery_days` (which can only
-    return integers when recovery happens before the window's end date).
-    Most stress windows are short enough that recovery tends to spill past
-    them; the extension makes Recovery Days informative in those cases
-    while still anchoring the trough to the actual stress event.
-    """
+    """Trough within the stress window; recovery search extends past window end."""
     sub = full_returns.loc[window_start:window_end].dropna()
     if len(sub) == 0:
         return None
@@ -151,17 +169,12 @@ def _recovery_days_extended(
     trough_date = sub.index[trough_pos_in_sub]
     prior_peak_level = float(running_max.iloc[trough_pos_in_sub])
 
-    # Continue compounding from window_start across the full forward history;
-    # using the same normalization as cum_window means prior_peak_level is
-    # directly comparable with cum_full at any later date.
     full_from_start = full_returns.loc[window_start:].dropna()
     cum_full = (1.0 + full_from_start).cumprod()
-
     if trough_date not in cum_full.index:
         return None
     trough_pos_in_full = cum_full.index.get_loc(trough_date)
     last_pos = min(trough_pos_in_full + cap_days, len(cum_full) - 1)
-    # Search strictly after the trough, up to (and including) the cap.
     search = cum_full.iloc[trough_pos_in_full + 1:last_pos + 1]
     recovered = search[search >= prior_peak_level]
     if len(recovered) == 0:
@@ -174,18 +187,36 @@ def _recovery_days_extended(
 # Table builders
 # ---------------------------------------------------------------------------
 
-def summary_table(returns_dict: dict[str, pd.Series]) -> pd.DataFrame:
-    """Full-sample metrics table. Rows = strategies, columns = metrics."""
+def summary_table(
+    returns_dict: dict[str, pd.Series],
+    weights_dict: dict[str, pd.DataFrame],
+    rf: pd.Series,
+    spy_returns: pd.Series | None = None,
+) -> pd.DataFrame:
+    """Sample metrics. Rows = strategies. Includes turnover, gross/net, excess Sharpe."""
     rows = []
+    labels = []
     for label, r in returns_dict.items():
-        rows.append({
-            "Ann. Return": annualized_return(r),
-            "Ann. Vol":    annualized_vol(r),
-            "Sharpe":      sharpe(r),
-            "Max DD":      max_drawdown(r),
-            "Calmar":      calmar(r),
-        })
-    return pd.DataFrame(rows, index=list(returns_dict.keys()))
+        w = weights_dict.get(label)
+        r_net = net_returns(r, w) if w is not None else r
+        rf_aligned = rf.reindex(r.index).fillna(0.0)
+        row = {
+            "Ann. Return (gross)": annualized_return(r),
+            "Ann. Return (net)":   annualized_return(r_net),
+            "Ann. Vol":            annualized_vol(r),
+            "Sharpe (excess)":     sharpe_excess(r, rf_aligned),
+            "Max DD":              max_drawdown(r),
+            "Calmar":              calmar(r),
+            "Turnover (1-way)":    annualized_turnover(w) if w is not None else float("nan"),
+        }
+        if spy_returns is not None:
+            spy_al = spy_returns.reindex(r.index).fillna(0.0)
+            row["Down Capture"] = down_capture(r, spy_al)
+            row["Down-Month Beta"] = beta_in_down_months(r, spy_al)
+            row["Worst-Decile SPY Mo"] = worst_decile_spy_month_return(r, spy_al)
+        rows.append(row)
+        labels.append(label)
+    return pd.DataFrame(rows, index=labels)
 
 
 def stress_period_table(
@@ -193,17 +224,7 @@ def stress_period_table(
     stress_periods: dict,
     recovery_cap_days: int = 504,
 ) -> pd.DataFrame:
-    """MultiIndex-column table: rows = strategies, columns = (period, metric).
-
-    Period column is the `display_name` from the stress_periods config.
-    Metrics: 'Return' (cumulative, NOT annualized), 'Max DD', 'Recovery Days'.
-
-    Return and Max DD are computed strictly within the stress window. Recovery
-    Days uses an in-window trough but extends the recovery search across the
-    full forward history, capped at `recovery_cap_days` trading days from the
-    trough (default 504 ≈ 2 years). Returns None when not recovered within the
-    cap; the UI surfaces None as "Not recovered".
-    """
+    """MultiIndex-column table: rows = strategies, columns = (period, metric)."""
     metrics_per_period = ["Return", "Max DD", "Recovery Days"]
     period_names = [v["display_name"] for v in stress_periods.values()]
     columns = pd.MultiIndex.from_product(
@@ -212,7 +233,7 @@ def stress_period_table(
     )
 
     data: dict[str, list] = {label: [] for label in returns_dict.keys()}
-    for period_key, period_def in stress_periods.items():
+    for _period_key, period_def in stress_periods.items():
         start, end = period_def["start"], period_def["end"]
         for label, r in returns_dict.items():
             sub = _slice_to_period(r, start, end)
@@ -225,64 +246,18 @@ def stress_period_table(
     return pd.DataFrame.from_dict(data, orient="index", columns=columns)
 
 
-# ---------------------------------------------------------------------------
-# Verification
-# ---------------------------------------------------------------------------
+def sensitivity_grid(
+    run_fn,
+    sma_grid: list[int] = (6, 8, 10, 12),
+    vol_grid: list[int] = (20, 60, 120),
+) -> pd.DataFrame:
+    """Small SMA × vol-window grid of excess Sharpes for Trend and Vol-Targeted.
 
-if __name__ == "__main__":
-    from config import STRESS_PERIODS
-    from data_loader import load_prices
-    from strategies import run_all_strategies
-
-    prices = load_prices()
-    strat_results = run_all_strategies(prices)
-    returns_dict = {label: ret for label, (ret, _) in strat_results.items()}
-
-    summary = summary_table(returns_dict)
-    stress = stress_period_table(returns_dict, STRESS_PERIODS)
-
-    pd.set_option("display.width", 200)
-    pd.set_option("display.max_columns", 50)
-    pd.set_option("display.float_format", lambda v: f"{v:.4f}" if isinstance(v, float) else str(v))
-
-    print("\n========== FULL-SAMPLE SUMMARY ==========")
-    fmt = summary.copy()
-    for col in ["Ann. Return", "Ann. Vol", "Max DD"]:
-        fmt[col] = fmt[col].map(lambda v: f"{v:.2%}")
-    for col in ["Sharpe", "Calmar"]:
-        fmt[col] = fmt[col].map(lambda v: f"{v:.2f}")
-    print(fmt.to_string())
-
-    print("\n========== STRESS-PERIOD TABLE ==========")
-    print(stress.to_string())
-
-    # Sanity check: SPY B&H in 2008 GFC must show ~-50% drawdown with trough in March 2009.
-    print("\n========== GFC SANITY CHECK (SPY Buy & Hold) ==========")
-    bh_ret = returns_dict["Buy & Hold SPY"]
-    gfc = STRESS_PERIODS["GFC_2008"]
-    bh_gfc = bh_ret.loc[gfc["start"]:gfc["end"]]
-    cum = (1.0 + bh_gfc).cumprod()
-    dd = cum / cum.cummax() - 1.0
-    trough_date = dd.idxmin()
-    trough_dd = float(dd.min())
-    total_ret = float(cum.iloc[-1] - 1.0)
-
-    print(f"Window: {gfc['start']} -> {gfc['end']}")
-    print(f"Trading days in window:  {len(bh_gfc)}")
-    print(f"Cumulative return:       {total_ret:.2%}")
-    print(f"Max drawdown:            {trough_dd:.2%}")
-    print(f"Trough date:             {trough_date.date()}")
-
-    audit_failed = False
-    if not (-0.60 <= trough_dd <= -0.45):
-        print(f"  WARNING: trough DD {trough_dd:.2%} outside expected ~[-60%, -45%] band")
-        audit_failed = True
-    if not (pd.Timestamp("2009-02-15") <= trough_date <= pd.Timestamp("2009-04-15")):
-        print(f"  WARNING: trough date {trough_date.date()} is not in Feb-Apr 2009 window")
-        audit_failed = True
-
-    if audit_failed:
-        print("\nGFC SANITY CHECK FAILED — STOP AND AUDIT UPSTREAM CODE")
-        raise SystemExit(1)
-    else:
-        print("\nGFC sanity check PASSED. Phase 3 verification complete.")
+    `run_fn(sma_months, vol_window) -> dict[label, excess_sharpe]`.
+    """
+    records = []
+    for sma in sma_grid:
+        for vw in vol_grid:
+            scores = run_fn(sma, vw)
+            records.append({"SMA months": sma, "Vol window": vw, **scores})
+    return pd.DataFrame(records).set_index(["SMA months", "Vol window"])
